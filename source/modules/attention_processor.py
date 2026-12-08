@@ -12,6 +12,13 @@ except ImportError:
 
 
 class CragVarlenFlashAttentionProcessor:
+    def __init__(self, *, use_triposg_layout: bool = True):
+        # TripoSG's pretrained projections expect a head-first packed QKV/KV
+        # split (as in TripoSGAttnProcessor2_0); the default keeps it for every
+        # existing module and checkpoint. False splits Q/K/V the standard way,
+        # for newly initialized projections.
+        self.use_triposg_layout = use_triposg_layout
+
     def __call__(
         self,
         attn: Attention,
@@ -44,22 +51,21 @@ class CragVarlenFlashAttentionProcessor:
         key = attn.to_k(encoder_hidden_states)
         value = attn.to_v(encoder_hidden_states)
 
-        if not attn.is_cross_attention:
-            qkv = torch.cat((query, key, value), dim=-1)
-            split_size = qkv.shape[-1] // attn.heads // 3
-            qkv = qkv.view(-1, attn.heads, split_size * 3)
-            query, key, value = torch.split(qkv, split_size, dim=-1)
-        else:
-            kv = torch.cat((key, value), dim=-1)
-            split_size = kv.shape[-1] // attn.heads // 2
-            kv = kv.view(-1, attn.heads, split_size * 2)
-            key, value = torch.split(kv, split_size, dim=-1)
+        head_dim = key.shape[-1] // attn.heads
+        if self.use_triposg_layout:
+            # Head-first packed split, exactly as in TripoSGAttnProcessor2_0.
+            if not attn.is_cross_attention:
+                qkv = torch.cat((query, key, value), dim=-1)
+                qkv = qkv.reshape(-1, attn.heads, 3 * head_dim)
+                query, key, value = qkv.split(head_dim, dim=-1)
+            else:
+                kv = torch.cat((key, value), dim=-1)
+                kv = kv.reshape(-1, attn.heads, 2 * head_dim)
+                key, value = kv.split(head_dim, dim=-1)
 
-        head_dim = key.shape[-1]
-
-        query = query.view(-1, attn.heads, head_dim)
-        key = key.view(-1, attn.heads, head_dim)
-        value = value.view(-1, attn.heads, head_dim)
+        query = query.reshape(-1, attn.heads, head_dim)
+        key = key.reshape(-1, attn.heads, head_dim)
+        value = value.reshape(-1, attn.heads, head_dim)
 
         if attn.norm_q is not None:
             query = attn.norm_q(query).to(query.dtype)
